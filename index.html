@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Opaska – monitor</title>
+<style>
+  :root { --bg:#0f1419; --card:#1a2129; --fg:#e6edf3; --muted:#8b98a5; --ok:#3fb950; --bad:#f85149; --ecg:#3fb950; --acc:#58a6ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.4 system-ui,sans-serif; padding:10px; max-width:900px; margin-inline:auto; }
+  h1 { font-size:18px; margin:4px 0 10px; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px; }
+  button { background:#238636; color:#fff; border:0; border-radius:8px; padding:10px 14px; font-size:14px; }
+  button.sec { background:#30363d; }
+  button:disabled { opacity:.4; }
+  .status { font-size:13px; color:var(--muted); }
+  .dot { display:inline-block; width:10px; height:10px; border-radius:50%; background:var(--bad); margin-right:6px; }
+  .dot.on { background:var(--ok); }
+  .card { background:var(--card); border-radius:12px; padding:10px; margin-bottom:10px; }
+  .card h2 { font-size:13px; font-weight:600; margin:0 0 6px; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; }
+  canvas { width:100%; display:block; border-radius:6px; background:#0b0f13; }
+  #ecg { height:200px; }
+  #accc { height:110px; }
+  .grid { display:grid; grid-template-columns:repeat(2,1fr); gap:10px; }
+  .big { font-size:34px; font-weight:700; line-height:1.1; }
+  .unit { font-size:14px; font-weight:400; color:var(--muted); }
+  .small { font-size:13px; color:var(--muted); }
+  label { font-size:13px; color:var(--muted); }
+  input[type=number] { width:70px; background:#0b0f13; color:var(--fg); border:1px solid #30363d; border-radius:6px; padding:6px; }
+  #log { font:11px/1.35 ui-monospace,monospace; color:var(--muted); white-space:pre-wrap; max-height:130px; overflow:auto; }
+  .acc-vals { display:flex; gap:14px; font-size:15px; margin-bottom:6px; }
+  .x{color:#f85149} .y{color:#3fb950} .z{color:#58a6ff}
+</style>
+</head>
+<body>
+<h1>Opaska – monitor</h1>
+
+<div class="row">
+  <button id="bConnect">Połącz</button>
+  <button id="bAll" class="sec">Wszystkie urządzenia</button>
+  <button id="bDisc" class="sec" disabled>Rozłącz</button>
+  <button id="bDemo" class="sec">Demo</button>
+</div>
+<div class="row">
+  <span class="status"><span class="dot" id="dot"></span><span id="stateTxt">Rozłączono</span></span>
+  <span class="status" id="rate"></span>
+</div>
+
+<div class="card">
+  <h2>EKG</h2>
+  <canvas id="ecg"></canvas>
+  <div class="row" style="margin:6px 0 0">
+    <label>Częstotliwość próbkowania (Hz): <input type="number" id="fs" value="128" min="20" max="1000"></label>
+    <span class="small" id="ecgInfo"></span>
+  </div>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h2>Tętno</h2>
+    <div class="big"><span id="hr">--</span> <span class="unit">bpm</span></div>
+  </div>
+  <div class="card">
+    <h2>SpO₂</h2>
+    <div class="big"><span id="spo2">--</span> <span class="unit">%</span></div>
+    <div class="small">jakość sygnału: <span id="sqi">--</span></div>
+  </div>
+  <div class="card">
+    <h2>Temperatura</h2>
+    <div class="big"><span id="temp">--</span> <span class="unit">°C</span></div>
+  </div>
+  <div class="card">
+    <h2>Wilgotność</h2>
+    <div class="big"><span id="hum">--</span> <span class="unit">%</span></div>
+  </div>
+  <div class="card" style="grid-column:1/-1">
+    <h2>Ciśnienie</h2>
+    <div class="big"><span id="press">--</span> <span class="unit">hPa</span></div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Akcelerometr (mg)</h2>
+  <div class="acc-vals"><span class="x">X: <b id="ax">--</b></span><span class="y">Y: <b id="ay">--</b></span><span class="z">Z: <b id="az">--</b></span></div>
+  <canvas id="accc"></canvas>
+</div>
+
+<div class="card">
+  <h2>Ostatnie linie</h2>
+  <div id="log"></div>
+</div>
+
+<script>
+'use strict';
+
+/* ---------- UUID usługi u-blox SPS (sprawdź w nRF Connect!) ---------- */
+const SPS_SERVICE = '2456e1b9-26e2-8f83-e744-f34f01e9d701';
+const SPS_FIFO    = '2456e1b9-26e2-8f83-e744-f34f01e9d703';
+const SPS_CREDITS = '2456e1b9-26e2-8f83-e744-f34f01e9d704';
+
+const $ = id => document.getElementById(id);
+const SECONDS = 8;
+
+/* ---------- stan ---------- */
+let device = null, fifo = null, credits = null;
+let demoTimer = null;
+let rxBuf = '';
+const dec = new TextDecoder('utf-8');
+let pkts = 0, lines = 0, lastRxMs = 0;
+let fs = 128;
+let ecgBuf = new Float32Array(fs * SECONDS), ecgW = 0, ecgN = 0;
+const ACC_N = 120;
+const accHist = { x: [], y: [], z: [] };
+const logLines = [];
+
+/* ---------- log ---------- */
+function log(s) {
+  logLines.push(s);
+  if (logLines.length > 8) logLines.shift();
+  $('log').textContent = logLines.join('\n');
+}
+
+/* ---------- EKG ---------- */
+function setFs(v) {
+  fs = Math.max(20, Math.min(1000, v | 0));
+  ecgBuf = new Float32Array(fs * SECONDS);
+  ecgW = 0; ecgN = 0;
+}
+function pushEcg(v) {
+  ecgBuf[ecgW] = v;
+  ecgW = (ecgW + 1) % ecgBuf.length;
+  if (ecgN < ecgBuf.length) ecgN++;
+}
+
+/* ---------- parser linii ---------- */
+function handleLine(line) {
+  line = line.trim();
+  if (!line) return;
+  lines++;
+  lastRxMs = performance.now();
+  const f = line.split(',');
+  switch (f[0]) {
+    case 'E':
+      for (let i = 1; i < f.length; i++) {
+        const v = Number(f[i]);
+        if (Number.isFinite(v)) pushEcg(v);
+      }
+      return;                       /* nie zaśmiecaj logu */
+    case 'P': {
+      const hr = Number(f[1]), sp = Number(f[2]), q = Number(f[3]);
+      $('hr').textContent   = hr > 0 ? hr : '--';
+      $('spo2').textContent = sp > 0 ? sp : '--';
+      $('sqi').textContent  = Number.isFinite(q) ? q : '--';
+      break;
+    }
+    case 'B':
+      $('temp').textContent  = f[1] ?? '--';
+      $('press').textContent = f[2] ?? '--';
+      $('hum').textContent   = f[3] ?? '--';
+      break;
+    case 'A': {
+      const x = Number(f[1]), y = Number(f[2]), z = Number(f[3]);
+      $('ax').textContent = x; $('ay').textContent = y; $('az').textContent = z;
+      for (const [k, v] of [['x', x], ['y', y], ['z', z]]) {
+        accHist[k].push(v);
+        if (accHist[k].length > ACC_N) accHist[k].shift();
+      }
+      return;
+    }
+    default:
+      break;
+  }
+  log(line.length > 70 ? line.slice(0, 70) + '…' : line);
+}
+
+function onData(ev) {
+  const dv = ev.target.value;
+  pkts++;
+  rxBuf += dec.decode(dv, { stream: true });
+  let i;
+  while ((i = rxBuf.indexOf('\n')) >= 0) {
+    const line = rxBuf.slice(0, i);
+    rxBuf = rxBuf.slice(i + 1);
+    handleLine(line);
+  }
+  if (rxBuf.length > 4000) rxBuf = '';   /* zabezpieczenie przed śmieciami */
+  if (pkts % 50 === 0) grantCredits();
+}
+
+async function grantCredits() {
+  if (!credits) return;
+  try { await credits.writeValueWithoutResponse(Uint8Array.of(100)); }
+  catch (e) { /* moduł może nie używać kredytów, ignoruj */ }
+}
+
+/* ---------- BLE ---------- */
+function setState(on, txt) {
+  $('dot').classList.toggle('on', on);
+  $('stateTxt').textContent = txt;
+  $('bDisc').disabled = !on;
+}
+
+async function connect(all) {
+  if (!navigator.bluetooth) {
+    log('Web Bluetooth niedostępne. Użyj Chrome na Androidzie, strona musi być na https.');
+    return;
+  }
+  stopDemo();
+  try {
+    const opts = all
+      ? { acceptAllDevices: true, optionalServices: [SPS_SERVICE] }
+      : { filters: [{ namePrefix: 'Opaska' }], optionalServices: [SPS_SERVICE] };
+    device = await navigator.bluetooth.requestDevice(opts);
+    device.addEventListener('gattserverdisconnected', () => {
+      setState(false, 'Rozłączono');
+      fifo = null; credits = null;
+    });
+    setState(false, 'Łączenie…');
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(SPS_SERVICE);
+    fifo = await svc.getCharacteristic(SPS_FIFO);
+    try {
+      credits = await svc.getCharacteristic(SPS_CREDITS);
+      await credits.startNotifications();
+    } catch (e) { credits = null; log('Brak charakterystyki kredytów (to może być OK)'); }
+    fifo.addEventListener('characteristicvaluechanged', onData);
+    await fifo.startNotifications();
+    await grantCredits();
+    rxBuf = ''; pkts = 0; lines = 0;
+    setState(true, 'Połączono: ' + (device.name || 'urządzenie'));
+    try { if (navigator.wakeLock) await navigator.wakeLock.request('screen'); } catch (e) {}
+  } catch (e) {
+    setState(false, 'Rozłączono');
+    log('Błąd: ' + e.message);
+  }
+}
+
+function disconnect() {
+  stopDemo();
+  if (device && device.gatt.connected) device.gatt.disconnect();
+  setState(false, 'Rozłączono');
+}
+
+/* ---------- DEMO (dane syntetyczne, bez Bluetooth) ---------- */
+function g(x, m, s) { return Math.exp(-((x - m) ** 2) / (2 * s * s)); }
+function ecgSynth(t) {
+  const ph = (t * 1.2) % 1;                      /* 72 bpm */
+  const v = 0.15 * g(ph, 0.20, 0.025) - 0.10 * g(ph, 0.37, 0.010)
+          + 1.00 * g(ph, 0.40, 0.012) - 0.25 * g(ph, 0.43, 0.012)
+          + 0.30 * g(ph, 0.65, 0.050);
+  return Math.round(2048 + v * 600 + (Math.random() - 0.5) * 12);
+}
+function startDemo() {
+  if (demoTimer) return;
+  disconnect();
+  setFs(fs);
+  let t = 0, tick = 0;
+  setState(true, 'DEMO (dane syntetyczne)');
+  demoTimer = setInterval(() => {
+    const n = Math.round(fs * 0.1), s = [];
+    for (let i = 0; i < n; i++, t += 1 / fs) s.push(ecgSynth(t));
+    handleLine('E,' + s.join(','));
+    const ax = Math.round(15 + Math.sin(tick / 8) * 40);
+    const ay = Math.round(30 + Math.cos(tick / 11) * 40);
+    handleLine(`A,${ax},${ay},${1050 + Math.round(Math.sin(tick / 5) * 12)}`);
+    if (tick % 10 === 0) {
+      handleLine(`P,${70 + (tick / 10 | 0) % 5},${97 + (tick / 10 | 0) % 3},3`);
+      handleLine(`B,${(27.8 + Math.random() * 0.1).toFixed(2)},${(1003.4 + Math.random()).toFixed(1)},${(33 + Math.random()).toFixed(1)}`);
+    }
+    tick++;
+  }, 100);
+  $('bDemo').textContent = 'Stop demo';
+}
+function stopDemo() {
+  if (!demoTimer) return;
+  clearInterval(demoTimer); demoTimer = null;
+  $('bDemo').textContent = 'Demo';
+  setState(false, 'Rozłączono');
+}
+
+/* ---------- rysowanie ---------- */
+function fit(c) {
+  const r = c.getBoundingClientRect(), d = window.devicePixelRatio || 1;
+  const w = Math.round(r.width * d), h = Math.round(r.height * d);
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+  return d;
+}
+function drawGrid(ctx, w, h, dx, dy) {
+  ctx.strokeStyle = '#1c2630'; ctx.lineWidth = 1; ctx.beginPath();
+  for (let x = 0; x <= w; x += dx) { ctx.moveTo(x, 0); ctx.lineTo(x, h); }
+  for (let y = 0; y <= h; y += dy) { ctx.moveTo(0, y); ctx.lineTo(w, y); }
+  ctx.stroke();
+}
+function drawEcg() {
+  const c = $('ecg'), d = fit(c), ctx = c.getContext('2d'), w = c.width, h = c.height;
+  ctx.clearRect(0, 0, w, h);
+  drawGrid(ctx, w, h, w / SECONDS, h / 4);
+  const len = ecgBuf.length;
+  if (ecgN < 2) return;
+  let mn = Infinity, mx = -Infinity;
+  for (let i = 0; i < ecgN; i++) {
+    const v = ecgBuf[(ecgW - ecgN + i + len) % len];
+    if (v < mn) mn = v; if (v > mx) mx = v;
+  }
+  if (mx - mn < 10) { const m = (mx + mn) / 2; mn = m - 5; mx = m + 5; }
+  const pad = (mx - mn) * 0.1; mn -= pad; mx += pad;
+  ctx.strokeStyle = '#3fb950'; ctx.lineWidth = 2 * d; ctx.beginPath();
+  for (let i = 0; i < ecgN; i++) {
+    const v = ecgBuf[(ecgW - ecgN + i + len) % len];
+    const x = w - ((ecgN - 1 - i) / (len - 1)) * w;
+    const y = h - ((v - mn) / (mx - mn)) * h;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  $('ecgInfo').textContent = `zakres: ${Math.round(mn)} … ${Math.round(mx)}`;
+}
+function drawAcc() {
+  const c = $('accc'), d = fit(c), ctx = c.getContext('2d'), w = c.width, h = c.height;
+  ctx.clearRect(0, 0, w, h);
+  drawGrid(ctx, w, h, w / 6, h / 4);
+  const R = 2000;                              /* ±2 g */
+  const cols = { x: '#f85149', y: '#3fb950', z: '#58a6ff' };
+  ctx.lineWidth = 1.5 * d;
+  for (const k of ['x', 'y', 'z']) {
+    const a = accHist[k]; if (a.length < 2) continue;
+    ctx.strokeStyle = cols[k]; ctx.beginPath();
+    a.forEach((v, i) => {
+      const x = w - ((a.length - 1 - i) / (ACC_N - 1)) * w;
+      const y = h / 2 - (Math.max(-R, Math.min(R, v)) / R) * (h / 2);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+}
+function frame() { drawEcg(); drawAcc(); requestAnimationFrame(frame); }
+
+/* ---------- statystyki ---------- */
+let lastPk = 0, lastLn = 0;
+setInterval(() => {
+  const age = lastRxMs ? ((performance.now() - lastRxMs) / 1000) : null;
+  $('rate').textContent = `pakiety/s: ${pkts - lastPk}, linie/s: ${lines - lastLn}` +
+    (age !== null ? `, ostatnie dane: ${age.toFixed(1)} s temu` : '');
+  lastPk = pkts; lastLn = lines;
+}, 1000);
+
+/* ---------- UI ---------- */
+$('bConnect').onclick = () => connect(false);
+$('bAll').onclick     = () => connect(true);
+$('bDisc').onclick    = disconnect;
+$('bDemo').onclick    = () => demoTimer ? stopDemo() : startDemo();
+$('fs').onchange      = e => setFs(Number(e.target.value));
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
