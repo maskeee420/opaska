@@ -5,13 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Opaska – monitor</title>
 <style>
-  :root { --bg:#0f1419; --card:#1a2129; --fg:#e6edf3; --muted:#8b98a5; --ok:#3fb950; --bad:#f85149; --ecg:#3fb950; --acc:#58a6ff; }
+  :root { --bg:#0f1419; --card:#1a2129; --fg:#e6edf3; --muted:#8b98a5; --ok:#3fb950; --bad:#f85149; }
   * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.4 system-ui,sans-serif; padding:10px; max-width:900px; margin-inline:auto; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.4 system-ui,sans-serif; padding:10px; max-width:1000px; margin-inline:auto; }
   h1 { font-size:18px; margin:4px 0 10px; }
   .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px; }
   button { background:#238636; color:#fff; border:0; border-radius:8px; padding:10px 14px; font-size:14px; }
   button.sec { background:#30363d; }
+  button.sm { padding:7px 11px; font-size:13px; }
   button:disabled { opacity:.4; }
   .status { font-size:13px; color:var(--muted); }
   .dot { display:inline-block; width:10px; height:10px; border-radius:50%; background:var(--bad); margin-right:6px; }
@@ -19,14 +20,23 @@
   .card { background:var(--card); border-radius:12px; padding:10px; margin-bottom:10px; }
   .card h2 { font-size:13px; font-weight:600; margin:0 0 6px; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; }
   canvas { width:100%; display:block; border-radius:6px; background:#0b0f13; }
-  #ecg { height:200px; }
+
+  /* EKG: na telefonie na całą szerokość ekranu, wyższy wykres */
+  .ecgcard { margin-inline:-10px; border-radius:0; padding:8px 6px; }
+  #ecg { height:300px; touch-action:none; }
+  .ctl { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:8px; font-size:13px; color:var(--muted); }
+  .ctl label { display:flex; align-items:center; gap:5px; }
+  select, input[type=number] { background:#0b0f13; color:var(--fg); border:1px solid #30363d; border-radius:6px; padding:6px; font-size:13px; }
+  input[type=number] { width:68px; }
+  #ecgWrap:fullscreen { background:var(--bg); padding:8px; display:flex; flex-direction:column; margin:0; border-radius:0; }
+  #ecgWrap:fullscreen #ecg { flex:1; height:auto; min-height:0; }
+  @media (min-width:700px) { .ecgcard { margin-inline:0; border-radius:12px; padding:10px; } #ecg { height:340px; } }
+
   #accc { height:110px; }
   .grid { display:grid; grid-template-columns:repeat(2,1fr); gap:10px; }
   .big { font-size:34px; font-weight:700; line-height:1.1; }
   .unit { font-size:14px; font-weight:400; color:var(--muted); }
   .small { font-size:13px; color:var(--muted); }
-  label { font-size:13px; color:var(--muted); }
-  input[type=number] { width:70px; background:#0b0f13; color:var(--fg); border:1px solid #30363d; border-radius:6px; padding:6px; }
   #log { font:11px/1.35 ui-monospace,monospace; color:var(--muted); white-space:pre-wrap; max-height:130px; overflow:auto; }
   .acc-vals { display:flex; gap:14px; font-size:15px; margin-bottom:6px; }
   .x{color:#f85149} .y{color:#3fb950} .z{color:#58a6ff}
@@ -46,13 +56,29 @@
   <span class="status" id="rate"></span>
 </div>
 
-<div class="card">
-  <h2>EKG</h2>
+<div class="card ecgcard" id="ecgWrap">
+  <h2>EKG (µV)</h2>
   <canvas id="ecg"></canvas>
-  <div class="row" style="margin:6px 0 0">
-    <label>Częstotliwość próbkowania (Hz): <input type="number" id="fs" value="128" min="20" max="1000"></label>
-    <span class="small" id="ecgInfo"></span>
+  <div class="ctl">
+    <label>Próbkowanie (Hz) <input type="number" id="fs" value="256" min="20" max="1000"></label>
+    <label>Okno
+      <select id="win">
+        <option value="3">3 s</option><option value="4">4 s</option><option value="6" selected>6 s</option>
+        <option value="8">8 s</option><option value="12">12 s</option><option value="16">16 s</option>
+      </select>
+    </label>
+    <label>Skala
+      <select id="scale">
+        <option value="auto" selected>auto</option>
+        <option value="250">±250 µV</option><option value="500">±500 µV</option>
+        <option value="1000">±1 mV</option><option value="2000">±2 mV</option><option value="5000">±5 mV</option>
+      </select>
+    </label>
+    <label><input type="checkbox" id="smooth"> wygładzanie</label>
+    <button class="sec sm" id="bPause">Pauza</button>
+    <button class="sec sm" id="bFull">Pełny ekran</button>
   </div>
+  <div class="small" id="ecgInfo" style="margin-top:6px"></div>
 </div>
 
 <div class="grid">
@@ -93,13 +119,18 @@
 <script>
 'use strict';
 
-/* ---------- UUID usługi u-blox SPS (sprawdź w nRF Connect!) ---------- */
+/* ---------- UUID usługi u-blox SPS ---------- */
 const SPS_SERVICE = '2456e1b9-26e2-8f83-e744-f34f01e9d701';
 const SPS_FIFO    = '2456e1b9-26e2-8f83-e744-f34f01e9d703';
 const SPS_CREDITS = '2456e1b9-26e2-8f83-e744-f34f01e9d704';
 
 const $ = id => document.getElementById(id);
-const SECONDS = 8;
+const MAX_SEC = 20;                         /* pojemność bufora EKG */
+
+/* ---------- ustawienia (zapamiętywane w telefonie) ---------- */
+const cfg = { fs: 256, win: 6, scale: 'auto', smooth: false };
+try { Object.assign(cfg, JSON.parse(localStorage.getItem('opaska_cfg') || '{}')); } catch (e) {}
+function saveCfg() { try { localStorage.setItem('opaska_cfg', JSON.stringify(cfg)); } catch (e) {} }
 
 /* ---------- stan ---------- */
 let device = null, fifo = null, credits = null;
@@ -107,29 +138,59 @@ let demoTimer = null;
 let rxBuf = '';
 const dec = new TextDecoder('utf-8');
 let pkts = 0, lines = 0, lastRxMs = 0;
-let fs = 128;
-let ecgBuf = new Float32Array(fs * SECONDS), ecgW = 0, ecgN = 0;
+
+let fs = cfg.fs;
+let ecgBuf = new Float32Array(fs * MAX_SEC), ecgW = 0, ecgN = 0;
+let viewLo = null, viewHi = null, lastScaleT = 0;
+let paused = false, snap = null;
+let winVec = new Float32Array(1);
+
 const ACC_N = 120;
 const accHist = { x: [], y: [], z: [] };
 const logLines = [];
 
-/* ---------- log ---------- */
 function log(s) {
   logLines.push(s);
   if (logLines.length > 8) logLines.shift();
   $('log').textContent = logLines.join('\n');
 }
 
-/* ---------- EKG ---------- */
+/* ---------- EKG: bufor ---------- */
 function setFs(v) {
   fs = Math.max(20, Math.min(1000, v | 0));
-  ecgBuf = new Float32Array(fs * SECONDS);
-  ecgW = 0; ecgN = 0;
+  cfg.fs = fs; saveCfg();
+  ecgBuf = new Float32Array(fs * MAX_SEC);
+  ecgW = 0; ecgN = 0; viewLo = viewHi = null; snap = null;
 }
 function pushEcg(v) {
   ecgBuf[ecgW] = v;
   ecgW = (ecgW + 1) % ecgBuf.length;
   if (ecgN < ecgBuf.length) ecgN++;
+}
+
+/* ---------- EKG: skala odporna na pojedyncze skoki ----------
+ * auto: zakres z percentyli 0,2% i 99,8% (kilka skrajnych próbek jest pomijanych),
+ * stała: środek = mediana okna, zakres = wybrana wartość. */
+function calcScale(v, n, mode, manual) {
+  const s = Float32Array.from(v.subarray(0, n)).sort();
+  const med = s[n >> 1];
+  let lo, hi;
+  if (mode === 'auto') {
+    lo = s[Math.floor((n - 1) * 0.002)];
+    hi = s[Math.ceil((n - 1) * 0.998)];
+    let r = hi - lo;
+    if (r < 20) { const m = (hi + lo) / 2; lo = m - 10; hi = m + 10; r = 20; }
+    lo -= r * 0.25; hi += r * 0.25;
+  } else {
+    lo = med - manual; hi = med + manual;
+  }
+  return [lo, hi];
+}
+
+function niceStep(raw) {
+  const p = Math.pow(10, Math.floor(Math.log10(raw)));
+  const f = raw / p;
+  return (f < 1.5 ? 1 : f < 3.5 ? 2 : f < 7.5 ? 5 : 10) * p;
 }
 
 /* ---------- parser linii ---------- */
@@ -145,7 +206,7 @@ function handleLine(line) {
         const v = Number(f[i]);
         if (Number.isFinite(v)) pushEcg(v);
       }
-      return;                       /* nie zaśmiecaj logu */
+      return;
     case 'P': {
       const hr = Number(f[1]), sp = Number(f[2]), q = Number(f[3]);
       $('hr').textContent   = hr > 0 ? hr : '--';
@@ -183,14 +244,13 @@ function onData(ev) {
     rxBuf = rxBuf.slice(i + 1);
     handleLine(line);
   }
-  if (rxBuf.length > 4000) rxBuf = '';   /* zabezpieczenie przed śmieciami */
+  if (rxBuf.length > 4000) rxBuf = '';
   if (pkts % 50 === 0) grantCredits();
 }
 
 async function grantCredits() {
   if (!credits) return;
-  try { await credits.writeValueWithoutResponse(Uint8Array.of(100)); }
-  catch (e) { /* moduł może nie używać kredytów, ignoruj */ }
+  try { await credits.writeValueWithoutResponse(Uint8Array.of(100)); } catch (e) {}
 }
 
 /* ---------- BLE ---------- */
@@ -241,14 +301,14 @@ function disconnect() {
   setState(false, 'Rozłączono');
 }
 
-/* ---------- DEMO (dane syntetyczne, bez Bluetooth) ---------- */
+/* ---------- DEMO ---------- */
 function g(x, m, s) { return Math.exp(-((x - m) ** 2) / (2 * s * s)); }
 function ecgSynth(t) {
-  const ph = (t * 1.2) % 1;                      /* 72 bpm */
+  const ph = (t * 1.2) % 1;
   const v = 0.15 * g(ph, 0.20, 0.025) - 0.10 * g(ph, 0.37, 0.010)
           + 1.00 * g(ph, 0.40, 0.012) - 0.25 * g(ph, 0.43, 0.012)
           + 0.30 * g(ph, 0.65, 0.050);
-  return Math.round(2048 + v * 600 + (Math.random() - 0.5) * 12);
+  return Math.round(v * 1000 + (Math.random() - 0.5) * 20);     /* µV */
 }
 function startDemo() {
   if (demoTimer) return;
@@ -259,6 +319,7 @@ function startDemo() {
   demoTimer = setInterval(() => {
     const n = Math.round(fs * 0.1), s = [];
     for (let i = 0; i < n; i++, t += 1 / fs) s.push(ecgSynth(t));
+    if (tick % 37 === 20) s[2] = -3300;                         /* sztuczny skok, do testu skali */
     handleLine('E,' + s.join(','));
     const ax = Math.round(15 + Math.sin(tick / 8) * 40);
     const ay = Math.round(30 + Math.cos(tick / 11) * 40);
@@ -291,34 +352,96 @@ function drawGrid(ctx, w, h, dx, dy) {
   for (let y = 0; y <= h; y += dy) { ctx.moveTo(0, y); ctx.lineTo(w, y); }
   ctx.stroke();
 }
+
 function drawEcg() {
   const c = $('ecg'), d = fit(c), ctx = c.getContext('2d'), w = c.width, h = c.height;
   ctx.clearRect(0, 0, w, h);
-  drawGrid(ctx, w, h, w / SECONDS, h / 4);
-  const len = ecgBuf.length;
-  if (ecgN < 2) return;
-  let mn = Infinity, mx = -Infinity;
-  for (let i = 0; i < ecgN; i++) {
-    const v = ecgBuf[(ecgW - ecgN + i + len) % len];
-    if (v < mn) mn = v; if (v > mx) mx = v;
+
+  const src = (paused && snap) ? snap : { buf: ecgBuf, w: ecgW, n: ecgN };
+  const len = src.buf.length;
+  const want = Math.round(fs * cfg.win);
+  const n = Math.min(src.n, want);
+
+  const padL = 46 * d, padB = 16 * d;
+  const pw = w - padL, ph = h - padB;
+  ctx.font = (11 * d) + 'px system-ui,sans-serif';
+
+  if (n < 16) {
+    ctx.fillStyle = '#6e7b88'; ctx.textAlign = 'center';
+    ctx.fillText('Brak danych EKG', w / 2, h / 2);
+    $('ecgInfo').textContent = '';
+    return;
   }
-  if (mx - mn < 10) { const m = (mx + mn) / 2; mn = m - 5; mx = m + 5; }
-  const pad = (mx - mn) * 0.1; mn -= pad; mx += pad;
-  ctx.strokeStyle = '#3fb950'; ctx.lineWidth = 2 * d; ctx.beginPath();
-  for (let i = 0; i < ecgN; i++) {
-    const v = ecgBuf[(ecgW - ecgN + i + len) % len];
-    const x = w - ((ecgN - 1 - i) / (len - 1)) * w;
-    const y = h - ((v - mn) / (mx - mn)) * h;
+
+  /* okno próbek (opcjonalne wygładzanie 3-punktowe) */
+  if (winVec.length < n) winVec = new Float32Array(n);
+  for (let i = 0; i < n; i++) winVec[i] = src.buf[(src.w - n + i + len) % len];
+  if (cfg.smooth) {
+    let p = winVec[0];
+    for (let i = 1; i < n - 1; i++) { const cur = winVec[i]; winVec[i] = (p + cur + winVec[i + 1]) / 3; p = cur; }
+  }
+
+  /* skala: przeliczana co 250 ms i płynnie doganiana, więc nie skacze */
+  const now = performance.now();
+  if (viewLo === null || (!paused && now - lastScaleT > 250)) {
+    lastScaleT = now;
+    const manual = cfg.scale === 'auto' ? 0 : Number(cfg.scale);
+    const [tLo, tHi] = calcScale(winVec, n, cfg.scale === 'auto' ? 'auto' : 'manual', manual);
+    if (viewLo === null) { viewLo = tLo; viewHi = tHi; }
+    else { viewLo += (tLo - viewLo) * 0.25; viewHi += (tHi - viewHi) * 0.25; }
+  }
+  const lo = viewLo, hi = viewHi, rng = hi - lo;
+  const yOf = v => ph - ((v - lo) / rng) * ph;
+
+  /* siatka amplitudy (µV) */
+  const step = niceStep(rng / 4);
+  ctx.textAlign = 'right'; ctx.fillStyle = '#6e7b88'; ctx.strokeStyle = '#1c2630'; ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let a = Math.ceil(lo / step) * step; a <= hi; a += step) {
+    const y = yOf(a);
+    ctx.moveTo(padL, y); ctx.lineTo(w, y);
+  }
+  ctx.stroke();
+  for (let a = Math.ceil(lo / step) * step; a <= hi; a += step) {
+    ctx.fillText(String(Math.round(a)), padL - 5 * d, yOf(a) + 4 * d);
+  }
+
+  /* siatka czasu: linia co 1 s (przy długim oknie co 2 s) */
+  const tstep = cfg.win > 8 ? 2 : 1;
+  ctx.textAlign = 'center'; ctx.beginPath();
+  for (let sec = 0; sec <= cfg.win; sec += tstep) {
+    const x = padL + pw - (sec / cfg.win) * pw;
+    ctx.moveTo(x, 0); ctx.lineTo(x, ph);
+  }
+  ctx.stroke();
+  for (let sec = 0; sec <= cfg.win; sec += tstep) {
+    const x = padL + pw - (sec / cfg.win) * pw;
+    ctx.fillText(sec === 0 ? 'teraz' : '-' + sec + ' s', Math.max(x, padL + 14 * d), h - 3 * d);
+  }
+
+  /* przebieg: skoki poza skalą są obcinane do krawędzi wykresu */
+  ctx.save();
+  ctx.beginPath(); ctx.rect(padL, 0, pw, ph); ctx.clip();
+  ctx.strokeStyle = '#3fb950'; ctx.lineWidth = 1.6 * d; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  ctx.beginPath();
+  for (let i = 0; i < n; i++) {
+    const x = padL + pw - ((n - 1 - i) / (want - 1)) * pw;
+    const y = Math.max(-5 * d, Math.min(ph + 5 * d, yOf(winVec[i])));
     if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
   }
   ctx.stroke();
-  $('ecgInfo').textContent = `zakres: ${Math.round(mn)} … ${Math.round(mx)}`;
+  ctx.restore();
+
+  $('ecgInfo').textContent =
+    `skala: ${Math.round(lo)} … ${Math.round(hi)} µV (${cfg.scale === 'auto' ? 'auto' : 'stała'})` +
+    ` · okno ${cfg.win} s · ${fs} Hz` + (paused ? ' · PAUZA' : '');
 }
+
 function drawAcc() {
   const c = $('accc'), d = fit(c), ctx = c.getContext('2d'), w = c.width, h = c.height;
   ctx.clearRect(0, 0, w, h);
   drawGrid(ctx, w, h, w / 6, h / 4);
-  const R = 2000;                              /* ±2 g */
+  const R = 2000;
   const cols = { x: '#f85149', y: '#3fb950', z: '#58a6ff' };
   ctx.lineWidth = 1.5 * d;
   for (const k of ['x', 'y', 'z']) {
@@ -344,11 +467,42 @@ setInterval(() => {
 }, 1000);
 
 /* ---------- UI ---------- */
+$('fs').value = cfg.fs;
+$('win').value = String(cfg.win);
+$('scale').value = String(cfg.scale);
+$('smooth').checked = !!cfg.smooth;
+
 $('bConnect').onclick = () => connect(false);
 $('bAll').onclick     = () => connect(true);
 $('bDisc').onclick    = disconnect;
 $('bDemo').onclick    = () => demoTimer ? stopDemo() : startDemo();
 $('fs').onchange      = e => setFs(Number(e.target.value));
+$('win').onchange     = e => { cfg.win = Number(e.target.value); viewLo = null; saveCfg(); };
+$('scale').onchange   = e => { cfg.scale = e.target.value; viewLo = null; saveCfg(); };
+$('smooth').onchange  = e => { cfg.smooth = e.target.checked; saveCfg(); };
+$('bPause').onclick   = () => {
+  paused = !paused;
+  snap = paused ? { buf: ecgBuf.slice(), w: ecgW, n: ecgN } : null;
+  $('bPause').textContent = paused ? 'Wznów' : 'Pauza';
+};
+$('bFull').onclick = async () => {
+  const el = $('ecgWrap');
+  try {
+    if (!document.fullscreenElement) {
+      await el.requestFullscreen();
+      try { await screen.orientation.lock('landscape'); } catch (e) {}
+    } else {
+      await document.exitFullscreen();
+    }
+  } catch (e) { log('Pełny ekran niedostępny: ' + e.message); }
+};
+document.addEventListener('fullscreenchange', () => {
+  const on = !!document.fullscreenElement;
+  $('bFull').textContent = on ? 'Zamknij pełny ekran' : 'Pełny ekran';
+  if (!on) { try { screen.orientation.unlock(); } catch (e) {} }
+});
+
+setFs(cfg.fs);
 requestAnimationFrame(frame);
 </script>
 </body>
